@@ -116,6 +116,36 @@ The MCP button in the app toolbar has copy-ready snippets for Claude Code and JS
 
 Results return the PNG path plus a small preview, so the agent can see what it made.
 
+## REST API: upload and edit an image
+
+From the repo root, run `./scripts/start_api.sh` to start the REST engine and load
+the already-downloaded Qwen-Image 2.1 model. The script returns when the model is
+ready. Run `./scripts/stop_api.sh` to unload it and stop the managed server.
+
+```bash
+BASE=http://your-mac:7860
+curl -fsS "$BASE/api/generate/upload" \
+  --form-string 'prompt=Replace the background with a snowy mountain landscape' \
+  -F 'images=@photo.png'
+```
+
+The upload endpoint accepts up to 10 PNG or JPEG files as repeated `images` fields,
+up to 64 MiB for the whole request and 16 megapixels per image. To pass generation
+options such as `steps` or `aspect_ratio`, add them as text form fields. The
+existing JSON `POST /api/generate` remains available for text-only prompts and
+images already on the Mac.
+
+A successful upload returns `202 Accepted` with a job object. Poll `GET /api/jobs/{id}`
+while its `status` is `queued` or `running`. If it reaches `error`, read the `error`
+field. If it reaches `done`, use `image.name` from that response to download the PNG:
+
+```bash
+curl -fsS "$BASE/api/images/IMAGE_NAME.png" -o result.png
+```
+
+See `/docs` on the REST server for the request schemas. The REST API has no login;
+keep it on a trusted network or behind an authenticated proxy.
+
 ## Memory safety
 
 The model needs about 33 GB, and generation needs more on top. If a Mac runs out of memory, macOS swaps

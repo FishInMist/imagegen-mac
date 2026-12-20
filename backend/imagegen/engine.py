@@ -12,6 +12,7 @@ import time
 import uuid
 from dataclasses import dataclass, field, fields
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from PIL import Image
 
@@ -63,6 +64,8 @@ class Job:
     error: str | None = None
     _done: threading.Event = field(default_factory=threading.Event, repr=False)
     _cancel: threading.Event = field(default_factory=threading.Event, repr=False)
+    _reference_paths: list[Path] = field(default_factory=list, repr=False)
+    _upload_dir: TemporaryDirectory | None = field(default=None, repr=False)
 
     def public(self) -> dict:
         data = {f.name: getattr(self, f.name) for f in fields(self) if not f.name.startswith("_")}
@@ -230,7 +233,10 @@ class Engine:
 
     # Jobs ------------------------------------------------------------------
 
-    def submit(self, params: GenerateParams, source: str = "ui") -> Job:
+    def submit(
+        self, params: GenerateParams, source: str = "ui", *, upload_dir: TemporaryDirectory | None = None
+    ) -> Job:
+        """Queue generation, taking ownership of the upload directory on success."""
         if not params.prompt or not params.prompt.strip():
             raise ValueError("Prompt must not be empty")
         with self._lock:
@@ -239,9 +245,12 @@ class Engine:
             spec = catalog.get(self.model_id)
         if len(params.reference_images) > spec.max_reference_images:
             raise ValueError(f"{spec.name} accepts at most {spec.max_reference_images} reference images")
+        reference_paths = []
         for ref in params.reference_images:
-            if not self.resolve_image_path(ref).exists():
+            path = Path(upload_dir.name) / ref if upload_dir is not None else self.resolve_image_path(ref)
+            if not path.exists():
                 raise ValueError(f"Reference image not found: {ref}")
+            reference_paths.append(path)
         limit = max_resolution()
         params.resolution = min(params.resolution, limit)
         if params.width is None or params.height is None:
@@ -258,7 +267,10 @@ class Engine:
         if params.seed is None or params.seed < 0:
             params.seed = random.randint(0, 2**31 - 1)
 
-        job = Job(id=uuid.uuid4().hex[:12], params=params, model_id=spec.id, source=source)
+        job = Job(
+            id=uuid.uuid4().hex[:12], params=params, model_id=spec.id, source=source,
+            _reference_paths=reference_paths, _upload_dir=upload_dir,
+        )
         job.total_steps = params.steps
         with self._lock:
             self._jobs[job.id] = job
@@ -273,13 +285,14 @@ class Engine:
         return [j.public() for j in sorted(self._jobs.values(), key=lambda j: j.created_at, reverse=True)]
 
     def cancel(self, job_id: str) -> bool:
-        job = self._jobs.get(job_id)
-        if not job or job.status not in ("queued", "running"):
-            return False
-        job._cancel.set()
-        if job.status == "queued":
-            self._finish(job, "cancelled", stage="Cancelled")
-        return True
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if not job or job.status not in ("queued", "running"):
+                return False
+            job._cancel.set()
+            if job.status == "queued":
+                self._finish(job, "cancelled", stage="Cancelled")
+            return True
 
     def _trim_jobs(self, keep: int = 50) -> None:
         finished = [j for j in self._jobs.values() if j.status in ("done", "error", "cancelled")]
@@ -287,14 +300,24 @@ class Engine:
             self._jobs.pop(j.id, None)
 
     def _finish(self, job: Job, status: str, stage: str, error: str | None = None) -> None:
-        job.status, job.stage, job.error, job.finished_at = status, stage, error, time.time()
+        if job._upload_dir is not None:
+            try:
+                job._upload_dir.cleanup()
+            except OSError:
+                log.exception("Could not remove uploads for job %s", job.id)
+            job._upload_dir = None
+        job.stage, job.error, job.finished_at = stage, error, time.time()
+        job.status = status
         job._done.set()
 
     def _worker(self) -> None:
         while True:
             job = self._queue.get()
-            if job.status != "queued":
-                continue
+            with self._lock:
+                if job.status != "queued":
+                    continue
+                job.stage = "Waiting for model to load"
+                job.status, job.started_at = "running", time.time()
             try:
                 self._run(job)
             except JobCancelled:
@@ -324,8 +347,6 @@ class Engine:
     def _run(self, job: Job) -> None:
         import torch
 
-        job.status, job.started_at = "running", time.time()
-        job.stage = "Waiting for model to load"
         while self.status == "loading" and not job._cancel.is_set():
             time.sleep(0.5)
         if job._cancel.is_set():
@@ -339,7 +360,7 @@ class Engine:
         prompt = p.prompt.strip()
         if p.transparent and not prompt.startswith("This is an RGBA image"):
             prompt = RGBA_PREFIX + prompt + RGBA_SUFFIX
-        refs = [Image.open(self.resolve_image_path(r)) for r in p.reference_images]
+        refs = [Image.open(path) for path in job._reference_paths]
         for img in refs:
             img.load()
 

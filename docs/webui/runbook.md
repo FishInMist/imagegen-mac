@@ -77,16 +77,20 @@ All browser sessions connected to this Streamlit process share one model engine 
 
 ## Running alongside the native app or REST API
 
-The web UI creates its own engine directly; it does **not** require the FastAPI server. To run REST/MCP separately, use another terminal:
+The web UI creates its own engine directly; it does **not** require the FastAPI server. To run REST/MCP separately, use these commands from the repo root:
 
 ```bash
-cd backend
-uv run python -m imagegen --port 7860
+./scripts/start_api.sh
+./scripts/stop_api.sh
 ```
+
+The start script runs the API in the background, loads the already-downloaded Qwen-Image 2.1 model, and returns when it is ready. It does not download the weights. If the weights are missing, download them from the web UI without loading the model there, then retry. API logs are in `$IMAGEGEN_HOME/api-server.log`.
+
+The stop script unloads the model and stops only the API process managed by these scripts. It does not wait for generation jobs to finish. If you set `IMAGEGEN_HOME` for startup, use the same value when stopping.
 
 The two processes have separate model state and queues. Loading a model in both consumes memory twice, so avoid doing so unless the machine has sufficient memory. They use the same storage paths by default. Restarting the web UI leaves the separate REST/MCP process running.
 
-`IMAGEGEN_HOST` and `IMAGEGEN_PORT` configure FastAPI, not Streamlit. Use Streamlit's flags or environment variables to change the web UI address or port.
+The API defaults to `0.0.0.0:7860`. Use `IMAGEGEN_HOST=127.0.0.1 ./scripts/start_api.sh` to keep it local, or set `IMAGEGEN_PORT` to choose a port. These variables don't configure Streamlit. Only expose the API to a trusted network.
 
 ## Troubleshooting
 

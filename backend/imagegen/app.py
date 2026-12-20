@@ -2,13 +2,21 @@
 
 import contextlib
 import shutil
+from collections.abc import AsyncIterator
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field
+from PIL import Image
+from pydantic import BaseModel, Field, ValidationError
+from starlette.datastructures import UploadFile
+from starlette.formparsers import MultiPartException, MultiPartParser
 
 from . import __version__, catalog, downloader, settings
-from .engine import Engine, GenerateParams
+from .engine import Engine, GenerateParams, Job
 from .mcp_server import build_mcp
 
 engine = Engine()
@@ -26,7 +34,7 @@ async def lifespan(_app: FastAPI):
 api = FastAPI(title="ImageGen", version=__version__, lifespan=lifespan)
 
 
-class GenerateRequest(BaseModel):
+class _GenerateOptions(BaseModel):
     prompt: str
     negative_prompt: str | None = None
     aspect_ratio: str = "1:1"
@@ -37,7 +45,65 @@ class GenerateRequest(BaseModel):
     seed: int | None = None
     cfg_scale: float = 1.0
     transparent: bool = False
+
+
+class GenerateRequest(_GenerateOptions):
     reference_images: list[str] = Field(default_factory=list)
+
+
+_MAX_UPLOAD_IMAGES = max(spec.max_reference_images for spec in catalog.MODELS.values())
+_MAX_UPLOAD_BYTES = 64 * 2**20
+_MAX_IMAGE_PIXELS = 16_000_000
+_MULTIPART_SCHEMA = _GenerateOptions.model_json_schema()
+_MULTIPART_SCHEMA["properties"]["images"] = {
+    "type": "array",
+    "items": {"type": "string", "format": "binary"},
+    "minItems": 1,
+    "maxItems": _MAX_UPLOAD_IMAGES,
+}
+_MULTIPART_SCHEMA["required"].append("images")
+
+
+class _UploadTooLarge(MultiPartException):
+    pass
+
+
+async def _bounded_upload_body(request: Request) -> AsyncIterator[bytes]:
+    remaining = _MAX_UPLOAD_BYTES
+    async for chunk in request.stream():
+        remaining -= len(chunk)
+        if remaining < 0:
+            raise _UploadTooLarge(f"Multipart request exceeds {_MAX_UPLOAD_BYTES // 2**20} MiB")
+        yield chunk
+
+
+def _save_uploads_and_submit(options: _GenerateOptions, images: list[UploadFile]) -> Job:
+    with contextlib.ExitStack() as cleanup:
+        directory = TemporaryDirectory(prefix="imagegen-input-")
+        cleanup.callback(directory.cleanup)
+        names = []
+        for index, upload in enumerate(images, start=1):
+            try:
+                with Image.open(upload.file, formats=("PNG", "JPEG")) as image:
+                    if image.width * image.height > _MAX_IMAGE_PIXELS:
+                        raise _UploadTooLarge(f"Image {index} exceeds {_MAX_IMAGE_PIXELS:,} pixels")
+                    suffix = "png" if image.format == "PNG" else "jpg"
+                    image.verify()
+            except (_UploadTooLarge, Image.DecompressionBombError) as exc:
+                raise HTTPException(413, f"Image {index} exceeds {_MAX_IMAGE_PIXELS:,} pixels") from exc
+            except (OSError, SyntaxError, ValueError) as exc:
+                raise HTTPException(400, f"Image {index} must be a valid PNG or JPEG") from exc
+
+            name = f"reference-{index}.{suffix}"
+            upload.file.seek(0)
+            with (Path(directory.name) / name).open("wb") as destination:
+                shutil.copyfileobj(upload.file, destination)
+            names.append(name)
+
+        params = GenerateParams(**options.model_dump(), reference_images=names)
+        job = _submit_job(params, source="api", upload_dir=directory)
+        cleanup.pop_all()  # The engine now owns these files until the job finishes.
+        return job
 
 
 def _model_info(spec: catalog.ModelSpec) -> dict:
@@ -127,15 +193,65 @@ def unload():
     return engine.public()
 
 
-@api.post("/api/generate")
-def generate(req: GenerateRequest):
+def _submit_job(params: GenerateParams, *, source: str, upload_dir: TemporaryDirectory | None = None) -> Job:
     try:
-        job = engine.submit(GenerateParams(**req.model_dump()), source="ui")
+        return engine.submit(params, source=source, upload_dir=upload_dir)
     except (ValueError, KeyError) as exc:
         raise HTTPException(400, str(exc)) from None
     except RuntimeError as exc:
         raise HTTPException(409, str(exc)) from None
-    return job.public()
+
+
+@api.post("/api/generate")
+def generate(req: GenerateRequest):
+    return _submit_job(GenerateParams(**req.model_dump()), source="ui").public()
+
+
+@api.post(
+    "/api/generate/upload",
+    status_code=202,
+    openapi_extra={"requestBody": {"required": True, "content": {
+        "multipart/form-data": {"schema": _MULTIPART_SCHEMA},
+    }}},
+)
+async def generate_upload(request: Request):
+    """Queue a prompt and one or more uploaded PNG or JPEG references."""
+    content_type = request.headers.get("content-type", "").partition(";")[0].strip().lower()
+    if content_type != "multipart/form-data":
+        raise HTTPException(415, "Expected multipart/form-data")
+
+    parser = MultiPartParser(
+        request.headers, _bounded_upload_body(request),
+        max_files=_MAX_UPLOAD_IMAGES, max_fields=len(_GenerateOptions.model_fields),
+    )
+    try:
+        form = await parser.parse()
+    except _UploadTooLarge as exc:
+        raise HTTPException(413, exc.message) from exc
+    except MultiPartException as exc:
+        raise HTTPException(400, exc.message) from exc
+
+    try:
+        options = {}
+        images = []
+        for name, value in form.multi_items():
+            if name == "images" and isinstance(value, UploadFile):
+                images.append(value)
+            elif name in _GenerateOptions.model_fields and name not in options and isinstance(value, str):
+                options[name] = value
+            else:
+                raise HTTPException(400, f"Unexpected or repeated form field: {name}")
+        if not images:
+            raise HTTPException(400, "Upload at least one image in the images field")
+        try:
+            generation = _GenerateOptions.model_validate(options)
+        except ValidationError as exc:
+            errors = [dict(error, loc=("body", *error["loc"])) for error in exc.errors()]
+            raise RequestValidationError(errors) from exc
+        job = await run_in_threadpool(_save_uploads_and_submit, generation, images)
+        return job.public()
+    finally:
+        await form.close()
 
 
 @api.get("/api/jobs")

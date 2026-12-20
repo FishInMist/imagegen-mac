@@ -13,6 +13,7 @@ dependencies = [
     "huggingface-hub>=1.0",
     "httpx>=0.28",
     "fastapi>=0.118",
+    "python-multipart>=0.0.32",
     "uvicorn>=0.37",
     "mcp>=2.0",
     "streamlit>=1.65",
