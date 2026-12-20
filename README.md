@@ -143,6 +143,10 @@ field. If it reaches `done`, use `image.name` from that response to download the
 curl -fsS "$BASE/api/images/IMAGE_NAME.png" -o result.png
 ```
 
+Downloading leaves the server copy available until `./scripts/stop_api.sh`.
+The stop script deletes fully downloaded results and their metadata from its own
+API run, leaving undownloaded images and other runs' files alone.
+
 See `/docs` on the REST server for the request schemas. The REST API has no login;
 keep it on a trusted network or behind an authenticated proxy.
 

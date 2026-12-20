@@ -1,9 +1,13 @@
 """Exercise REST uploads, the real job queue, and PNG downloads without a model."""
 
 import asyncio
+import json
+import os
+import sys
 import tempfile
 import threading
 import unittest
+import uuid
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,7 +17,8 @@ import httpx
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from imagegen import app
+from imagegen import _api_service, app
+from imagegen._api_outputs import RUN_OPTION
 
 
 def image_bytes(color, format="PNG"):
@@ -104,6 +109,44 @@ class APIUploadTest(unittest.TestCase):
             self.assertEqual(edited.getpixel((0, 0)), (255, 0, 0))
             self.assertGreater(edited.getpixel((1, 0))[2], 240)
         self.assertEqual(list(self.uploads.iterdir()), [])
+
+    def test_stop_only_removes_completed_downloads_from_managed_run(self):
+        run_id = uuid.uuid4().hex
+        home = self.output.parent
+        state = home / "api-server.json"
+        state.write_text(json.dumps(dict(pid=os.getpid(), token=run_id, host="127.0.0.1", port=7860,
+                                         output_dir=str(self.output))))
+        previous_run = self.output / f"20260101-120000-123456789abc-{uuid.uuid4().hex}.png"
+        previous_run.write_bytes(image_bytes("blue"))
+        previous_run.with_suffix(".json").write_text("{}")
+        files = []
+        with patch.object(app.settings, "HOME", home), patch.dict(sys._xoptions, {RUN_OPTION: run_id}):
+            for prompt in ("full download", "partial download", "never downloaded"):
+                response = self.upload(prompt)
+                self.assertEqual(response.status_code, 202, response.text)
+                job = self.jobs[-1]
+                self.assertTrue(job.wait(5))
+                result = self.poll(job.id)
+                self.assertEqual(result["status"], "done", result)
+                files.append(self.output / result["image"]["name"])
+
+            full, partial, _ = files
+            for image, headers, expected in (
+                (full, {}, 200), (partial, {"Range": "bytes=0-7"}, 206), (previous_run, {}, 200)
+            ):
+                self.assertEqual(self.client.get(f"/api/images/{image.name}", headers=headers).status_code, expected)
+                self.assertTrue(image.is_file())
+
+            # Stop may be invoked without the custom IMAGEGEN_OUTPUT_DIR set at start.
+            with (patch.object(app.settings, "OUTPUT_DIR", home), patch.object(_api_service, "_STATE", state)):
+                _api_service._stop()
+
+        self.assertFalse(state.exists())
+        self.assertFalse(full.exists())
+        self.assertFalse(full.with_suffix(".json").exists())
+        for image in (*files[1:], previous_run):
+            self.assertTrue(image.is_file())
+            self.assertTrue(image.with_suffix(".json").is_file())
 
     def test_generation_error_preserves_job_and_cleans_uploads(self):
         with self.assertLogs("imagegen.engine", level="ERROR"):

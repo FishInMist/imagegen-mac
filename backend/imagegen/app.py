@@ -12,10 +12,12 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse
 from PIL import Image
 from pydantic import BaseModel, Field, ValidationError
+from starlette.background import BackgroundTask
 from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 
 from . import __version__, catalog, downloader, settings
+from ._api_outputs import download_log_for, record_download
 from .engine import Engine, GenerateParams, Job
 from .mcp_server import build_mcp
 
@@ -278,11 +280,13 @@ def history(limit: int = 200):
 
 
 @api.get("/api/images/{name}")
-def image(name: str):
+def image(name: str, request: Request):
     path = settings.OUTPUT_DIR / name
     if path.name != name or not path.exists():
         raise HTTPException(404, "Image not found")
-    return FileResponse(path)
+    download_log = download_log_for(name) if "range" not in request.headers else None
+    background = BackgroundTask(record_download, download_log, name) if download_log is not None else None
+    return FileResponse(path, background=background)
 
 
 @api.delete("/api/images/{name}")

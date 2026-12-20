@@ -17,6 +17,7 @@ from tempfile import TemporaryDirectory
 from PIL import Image
 
 from . import catalog, downloader, settings
+from ._api_outputs import tag_output
 
 log = logging.getLogger(__name__)
 
@@ -406,7 +407,8 @@ class Engine:
 
     def _save(self, job: Job, image: Image.Image, final_prompt: str) -> dict:
         stamp = time.strftime("%Y%m%d-%H%M%S")
-        name = f"{stamp}-{job.id}.png"
+        stem = tag_output(f"{stamp}-{job.id}")
+        name = f"{stem}.png"
         path = settings.OUTPUT_DIR / name
         image.save(path)
         meta = {

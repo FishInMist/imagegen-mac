@@ -86,7 +86,7 @@ The web UI creates its own engine directly; it does **not** require the FastAPI 
 
 The start script runs the API in the background, loads the already-downloaded Qwen-Image 2.1 model, and returns when it is ready. It does not download the weights. If the weights are missing, download them from the web UI without loading the model there, then retry. API logs are in `$IMAGEGEN_HOME/api-server.log`.
 
-The stop script unloads the model and stops only the API process managed by these scripts. It does not wait for generation jobs to finish. If you set `IMAGEGEN_HOME` for startup, use the same value when stopping.
+The stop script unloads the model and stops only the API process managed by these scripts. It does not wait for generation jobs to finish. After stopping, it removes the PNGs and metadata for images that this API run generated and served in a full download. Images that were not downloaded, were requested only with byte ranges, or came from another run or the web or native UI are kept. If you set `IMAGEGEN_HOME` for startup, use the same value when stopping.
 
 The two processes have separate model state and queues. Loading a model in both consumes memory twice, so avoid doing so unless the machine has sufficient memory. They use the same storage paths by default. Restarting the web UI leaves the separate REST/MCP process running.
 

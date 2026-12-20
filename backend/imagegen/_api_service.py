@@ -11,10 +11,12 @@ import time
 import uuid
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
 
 from . import settings
+from ._api_outputs import RUN_OPTION, clean_downloaded
 
 _MODEL = "qwen-image-2.1"
 _STATE = settings.HOME / "api-server.json"
@@ -27,7 +29,7 @@ class _ServiceError(Exception):
 
 
 def _token_arg(token: str) -> str:
-    return f"imagegen_api_server={token}"
+    return f"{RUN_OPTION}={token}"
 
 
 @dataclass(frozen=True)
@@ -36,6 +38,7 @@ class _Server:
     token: str
     host: str
     port: int
+    output_dir: str | None = None
 
     @property
     def url(self) -> str:
@@ -82,13 +85,14 @@ def _read_state() -> _Server | None:
 def _launch() -> _Server:
     if not 1 <= settings.PORT <= 65535:
         raise _ServiceError("IMAGEGEN_PORT must be between 1 and 65535")
+    output_dir = str(settings.OUTPUT_DIR.resolve())
     token = uuid.uuid4().hex
     with _LOG.open("ab") as log:
         process = subprocess.Popen(
             [sys.executable, "-u", "-X", _token_arg(token), "-m", "imagegen"],
             stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
         )
-    server = _Server(process.pid, token, settings.HOST, settings.PORT)
+    server = _Server(process.pid, token, settings.HOST, settings.PORT, output_dir)
     pending = _STATE.with_suffix(".tmp")
     try:
         pending.write_text(json.dumps(asdict(server)))
@@ -142,7 +146,6 @@ def _terminate(server: _Server) -> None:
             time.sleep(0.25)
     if server.running():
         raise _ServiceError(f"API server PID {server.pid} did not stop")
-    _STATE.unlink(missing_ok=True)
 
 
 def _start() -> None:
@@ -166,6 +169,7 @@ def _start() -> None:
             with _lock():
                 if _read_state() == server:
                     _terminate(server)
+                    _STATE.unlink(missing_ok=True)
 
     print(f"API ready at {server.url} (PID {server.pid}). Log: {_LOG}")
 
@@ -176,17 +180,22 @@ def _stop() -> None:
         if server is None:
             print("No API server started by these scripts is running.")
             return
-        if not server.running():
-            _STATE.unlink(missing_ok=True)
+        if server.running():
+            if server.listening():
+                try:
+                    server.request("/api/unload", "POST")
+                except (OSError, _ServiceError) as error:
+                    print(f"Could not unload the model before stopping: {error}", file=sys.stderr)
+            _terminate(server)
+            print("API server stopped.")
+        else:
             print("The managed API server is no longer running.")
-            return
-        if server.listening():
-            try:
-                server.request("/api/unload", "POST")
-            except (OSError, _ServiceError) as error:
-                print(f"Could not unload the model before stopping: {error}", file=sys.stderr)
-        _terminate(server)
-    print("API server stopped.")
+
+        if server.output_dir is not None:
+            removed = clean_downloaded(Path(server.output_dir), server.token)
+            if removed:
+                print(f"Removed {removed} downloaded image(s) from the server.")
+        _STATE.unlink(missing_ok=True)
 
 
 def main() -> int:
