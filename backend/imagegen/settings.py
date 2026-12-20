@@ -12,7 +12,7 @@ HOME = _dir("IMAGEGEN_HOME", Path.home() / "Library" / "Application Support" / "
 MODELS_DIR = _dir("IMAGEGEN_MODELS_DIR", HOME / "models")
 OUTPUT_DIR = _dir("IMAGEGEN_OUTPUT_DIR", Path.home() / "Pictures" / "ImageGen")
 
-HOST = os.environ.get("IMAGEGEN_HOST", "127.0.0.1")
+HOST = os.environ.get("IMAGEGEN_HOST", "0.0.0.0")
 PORT = int(os.environ.get("IMAGEGEN_PORT", "7860"))
 
 # Override the automatic GPU memory limit (total memory minus 30%, at least 12 GB kept free).

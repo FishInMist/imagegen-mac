@@ -1,0 +1,4 @@
+[server]
+# Transformers exposes lazy modules; source discovery can import unrelated models.
+# Restart Streamlit after code edits instead of scanning ML dependencies.
+fileWatcherType = "none"
