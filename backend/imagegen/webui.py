@@ -231,8 +231,10 @@ with st.form("generate"):
         st.selectbox("Aspect ratio", options=aspects, key="aspect_ratio")
     with col2:
         st.selectbox("Quality", options=["draft", "standard", "high"], key="quality")
-        st.number_input("Steps", min_value=1, max_value=100,
-                        key="steps")
+        if model_spec.fixed_steps:
+            st.number_input("Steps", value=model_spec.default_steps, disabled=True)
+        else:
+            st.number_input("Steps", min_value=1, max_value=100, key="steps")
     col3, col4 = st.columns(2)
     with col3:
         st.number_input("Seed", min_value=-1, key="seed",
@@ -270,7 +272,8 @@ if submitted:
             negative_prompt=st.session_state.negative_prompt.strip() or None,
             aspect_ratio=st.session_state.aspect_ratio,
             resolution=quality_resolution(st.session_state.quality),
-            steps=int(st.session_state.steps), seed=int(st.session_state.seed),
+            steps=model_spec.default_steps if model_spec.fixed_steps else int(st.session_state.steps),
+            seed=int(st.session_state.seed),
             cfg_scale=float(st.session_state.cfg_scale) if st.session_state.negative_prompt.strip() else 1.0,
             transparent=st.session_state.transparent,
             reference_images=[str(path.resolve()) for path in saved_refs],

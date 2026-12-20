@@ -96,10 +96,24 @@ class WebUITest(unittest.TestCase):
         self.assertFalse(self.app.exception)
         params, source = self.engine.submissions[0]
         self.assertEqual((params.prompt, params.cfg_scale, source), ("A lighthouse", 1.0, "webui"))
-        self.assertEqual(len(self.app.get("progress")), 2)
+        self.assertIn("1/40 steps", [progress.proto.text for progress in self.app.get("progress")])
         self.app.button(key="cancel-job-test-job").click().run()
         self.assertFalse(self.app.exception)
         self.assertEqual(self.engine.current.public()["status"], "cancelled")
+
+    def test_switching_to_turbo_uses_fixed_steps(self):
+        self.app.run()
+        self.app.number_input(key="steps").set_value(20).run()
+        self.engine.model_id = "qwen-image-2.1-turbo"
+        self.app.run()
+        steps = next(widget for widget in self.app.number_input if widget.label == "Steps")
+        self.assertEqual(steps.value, 8)
+        self.assertTrue(steps.proto.disabled)
+        self.app.text_area(key="prompt").input("A lighthouse")
+        self.button("Generate").click().run()
+        self.assertFalse(self.app.exception)
+        params, _ = self.engine.submissions[0]
+        self.assertEqual(params.steps, 8)
 
     def test_empty_prompt_and_reuse(self):
         image = Path(self.temp.name) / "old.png"

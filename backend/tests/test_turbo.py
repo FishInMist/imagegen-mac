@@ -72,6 +72,7 @@ class TurboTests(unittest.TestCase):
                 return SimpleNamespace(images=[Image.new('RGBA', (256, 256))])
             self.engine._pipe = pipeline
             torch = SimpleNamespace(Generator=Mock())
+            job.started_at = job.created_at  # This test bypasses the queue worker.
             with patch.dict('sys.modules', {'torch': torch}), patch('imagegen.engine.memory_pressure_critical', return_value=False):
                 self.engine._run(job)
             self.assertEqual(job.status, 'done')
